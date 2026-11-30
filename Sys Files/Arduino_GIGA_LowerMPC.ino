@@ -1,9 +1,10 @@
 /*
- * — Arduino GIGA R1 WiFi lower controller / HIL interface.
+ * Arduino GIGA R1 WiFi lower controller / HIL interface.
  * -------------------------------------------------------------------
- * Plant bridge: USB CDC Serial request/response to MATLAB/Simulink (1 s nominal step).
+ * Plant bridge: USB CDC Serial request/response to MATLAB (1-s virtual plant step).
+ * In compressed bench mode, one lower-MPC sample is executed per virtual second
+ * without a one-second wall-clock delay; upper supervisory updates gate every 300 steps.
  * Supervisory and telemetry path: MQTT between GIGA and Python/web dashboard.
- * Lower layer: 1 Hz current-tracking MPC; local interlocks override it.
  * Operator display: Nextion on Serial3; DS3231 over I2C.
  * USB CDC Serial is exclusively the framed newline-delimited MATLAB plant link.
  *
@@ -11,6 +12,15 @@
  * This firmware does not constitute a certified physical-stack protection
  * system. Do not connect a real stack without independently validated
  * hardwired safety circuits, contactors and gas-analysis instrumentation.
+ *
+ * Compressed-HIL communication correction:
+ *   - Plant telemetry is queued after each completed batch.
+ *   - Failed MQTT client publications are retried while the board reconnects.
+ *   - The upper supervisory watchdog starts only after PubSubClient reports
+ *     that the telemetry packet was accepted for transmission.
+ *   - An accepted publish is NOT a broker/application acknowledgement. For
+ *     end-to-end delivery assurance, Python should acknowledge the telemetry
+ *     sequence explicitly (future protocol enhancement).
  */
 #include <Wire.h>
 #include "RTClib.h"
@@ -22,36 +32,49 @@
 #if defined(__has_include)
   #if __has_include(<mbed_stats.h>)
     #include <mbed_stats.h>
-    #define M2_HAS_MBED_STATS 1
+    #define HAS_MBED_STATS 1
   #endif
 #endif
-#ifndef M2_HAS_MBED_STATS
-  #define M2_HAS_MBED_STATS 0
+#ifndef HAS_MBED_STATS
+  #define HAS_MBED_STATS 0
 #endif
 
-// Copy m2_secrets.example.h to m2_secrets.h and enter local Wi-Fi credentials.
-// The actual credentials are intentionally not included in this package.
-#if __has_include("m2_secrets.h")
-  #include "m2_secrets.h"
+#if __has_include("secrets.h")
+  #include "secrets.h"
 #else
-//NOTE!!!!
-  #define M2_WIFI_SSID "Place Your Network SSID here"
-  #define M2_WIFI_PASS "Place your Password"
-  
+  // Create secrets.h beside this sketch and define your private credentials.
+  #define WIFI_SSID "YourSSID_here"
+  #define WIFI_PASS "YourPass_here"
 #endif
-#ifndef M2_MQTT_HOST
-  #define M2_MQTT_HOST "broker.hivemq.com"
+#ifndef MQTT_HOST
+  #define MQTT_HOST "broker.hivemq.com"
 #endif
-#ifndef M2_MQTT_PORT
-  #define M2_MQTT_PORT 1883
+#ifndef MQTT_PORT
+  #define MQTT_PORT 1883
 #endif
 
 // =====================================================================
 // BENCH / HIL MODE SWITCHES
 // =====================================================================
-#define M2_BENCH_MODE 0
-#define M2_BYPASS_SAFETY_PINS 1   // HIL bench only; not valid for physical-stack operation.
-#define M2_LOCAL_SIM_FALLBACK 0
+#define BENCH_MODE 0
+#define BYPASS_SAFETY_PINS 1   // HIL bench only; not valid for physical-stack operation.
+#define LOCAL_SIM_FALLBACK 0
+// Batched time-compressed HIL: GIGA evaluates 300 consecutive 1-s virtual
+// lower-MPC samples, sends their command sequence once to MATLAB, and receives
+// the synchronised plant state after MATLAB integrates all 300 plant steps.
+// This is an accelerated offline/bench experiment, NOT a hard real-time mode.
+#define TIME_COMPRESSED_HIL 1
+#define COMPRESSED_TELEMETRY_STRIDE_STEPS 300UL
+#define COMPRESSED_BATCH_STEPS 300UL
+static_assert(COMPRESSED_BATCH_STEPS == COMPRESSED_TELEMETRY_STRIDE_STEPS,
+              "Batch size must equal the telemetry/supervisory interval in 1-s virtual steps");
+// The supervisory computation/network response is allowed more wall time than
+// a real-time control loop. Plant-link timeout remains independently bounded.
+#define COMPRESSED_UPPER_WAIT_TIMEOUT_MS 120000UL
+#define COMPRESSED_PLANT_LINK_TIMEOUT_MS 30000UL
+#define COMPRESSED_COMMAND_TIMEOUT_SIM_S 600.0f
+#define COMPRESSED_TELEMETRY_RETRY_MS 2000UL
+#define COMPRESSED_TELEMETRY_DELIVERY_TIMEOUT_MS 180000UL
 #ifndef ENABLE_GSM_FALLBACK
   #define ENABLE_GSM_FALLBACK 0
 #endif
@@ -61,22 +84,23 @@
 #endif
 
 // ---------------- Network / MQTT settings ----------------
-const char* WIFI_SSID = M2_WIFI_SSID;
-const char* WIFI_PASS = M2_WIFI_PASS;
-const char* MQTT_HOST = M2_MQTT_HOST;
-const uint16_t MQTT_PORT = M2_MQTT_PORT;
+const char* WIFI_SSID = WIFI_SSID;
+const char* WIFI_PASS = WIFI_PASS;
+const char* MQTT_HOST = MQTT_HOST;
+const uint16_t MQTT_PORT = MQTT_PORT;
 const char* MQTT_CLIENT_ID = "m2-pem-giga";
 const char* MQTT_GSM_CLIENT_ID = "m2-pem-giga-gsm";
 const char* GSM_APN = "REPLACE_WITH_SIM_PROVIDER_APN";
 const char* GSM_USER = "";
 const char* GSM_PASS = "";
 
-const char* TOPIC_COMMAND = "m2/knh_pem_hil_m2_2026/upper/setpoint";
-const char* TOPIC_TELEMETRY = "m2/knh_pem_hil_m2_2026/arduino/telemetry";
+const char* TOPIC_COMMAND = "m2/knh_pem_hil_2026/upper/setpoint";
+const char* TOPIC_TELEMETRY = "m2/knh_pem_hil_2026/arduino/telemetry";
 const char* TOPIC_LEGACY_COMMAND = "dashboard/command";
 const char* TOPIC_LEGACY_SIMULINK = "arduino/simulink";
 const char* TOPIC_LEGACY_EMERGENCY = "arduino/emergency";
-const char* TOPIC_LOG = "m2/knh_pem_hil_m2_2026/arduino/log";
+const char* TOPIC_LOG = "m2/knh_pem_hil_2026/arduino/log";
+const char* TOPIC_RUN_ACK = "arduino/run_ack";
 
 #define NEXTION_POWER_BUTTON_ID 15
 #define NEXTION_START_BUTTON_ID 16
@@ -87,8 +111,8 @@ const float I_MIN_A = 100.0f;
 const float I_MAX_A = 1400.0f;
 const float CELL_VOLTAGE_MAX_V = 2.5f;
 const float TEMPERATURE_MAX_C = 80.0f;
-const float PURITY_MIN_MODEL_PCT = 99.5f;       // Product-quality target
-const float H2_IN_O2_LIMIT_PPM = 20000.0f;       // 2 vol% process-safety threshold
+const float PURITY_MIN_MODEL_PCT = 99.5f;
+const float H2_IN_O2_LIMIT_PPM = 20000.0f;
 const float PRESSURE_MAX_BAR = 30.0f;
 const float FARADAY_EFF = 0.95f;
 
@@ -129,8 +153,12 @@ const uint32_t PLANT_LINK_TIMEOUT_MS = 3000UL;
 const uint32_t PLANT_LINK_STARTUP_TIMEOUT_MS = 10000UL;
 const uint32_t COMMAND_TIMEOUT_MS = 600000;
 const int MPC_HORIZON = 5;
-const float MPC_DT_S = 1.0f;
-const float MPC_TAU_S = 5.0f; // matches tau_I_s in the shared m2_config.json
+constexpr uint32_t MPC_DT_MS = 1000UL;
+constexpr float MPC_DT_S = static_cast<float>(MPC_DT_MS) / 1000.0f;
+constexpr float MPC_TAU_S = 5.0f;
+#if TIME_COMPRESSED_HIL
+  static_assert(MPC_DT_MS == 1000UL, "Compressed HIL requires a 1-s virtual controller sample");
+#endif
 const float MPC_Q = 10.0f;
 const float MPC_R = 0.08f;
 const float MPC_TERMINAL = 40.0f;
@@ -143,7 +171,7 @@ const int PIN_H2_SENSOR_OK = 23;
 const int PIN_OVERPRESSURE_OK = 24;
 const int PIN_WATER_OK = 25;
 const int PIN_MQ8_ANALOG = A4;
-const int MQ8_TRIP_ADC = 0; // Disabled in this simulated HIL build; configure for calibrated hardware.
+const int MQ8_TRIP_ADC = 0;
 uint16_t mq8Raw = 0;
 
 WiFiClient wifiClient;
@@ -153,6 +181,12 @@ void processPlantReplyLine(const char* line);
 void readSerialPlantBridge();
 PubSubClient& activeMqtt();
 bool activeMqttConnected();
+void checkSafety();
+float runLowerMPC(float referenceA);
+bool publishTelemetry();
+void executeLowerControlBatch(uint32_t now);
+void executeLowerControlTick(uint32_t now);
+
 HardwareSerial &nexSerial = Serial3;
 RTC_DS3231 rtc;
 const uint32_t NEXTION_BAUD = 9600;
@@ -182,7 +216,7 @@ uint32_t lastPlantReplyMs = 0;
 float appliedCurrentA = I_MIN_A;
 bool plantReplyReady = false;
 bool requestPending = false;
-bool plantLinkPrimed = false; // true only after the first valid Simulink step reply
+bool plantLinkPrimed = false;
 bool havePlantReply = false;
 String resetStatus = "not_requested";
 bool latchedTrip = false;
@@ -229,15 +263,34 @@ float plantCycleMs = 0.0f;
 float lowerLoopMs = 0.0f;
 float lowerSolveMs = 0.0f;
 float lowerTickIntervalMs = 0.0f;
+float lowerBatchWallMs = 0.0f;
+float plantBatchWallMs = 0.0f;
+float plantBatchAvgStepMs = 0.0f;
+float controllerEstimatorErrorA = 0.0f;
+uint32_t batchStepsCompleted = 0;
+uint32_t batchRequestSeqEnd = 0;
+float predictedCurrentEndA = 0.0f;
 uint32_t lastControlTickAtMs = 0;
 uint32_t lastRequestAtMs = 0;
 uint32_t missedDeadlineCount = 0;
 float plantTimeS = 0.0f;
 float simTimeS = 0.0f;
+float upperCommandAtSimTimeS = 0.0f;
+bool timeCompressedAwaitingUpperCommand = false;
+uint32_t upperWaitStartedMs = 0;
+bool compressedWaitTimerStarted = false;
+bool compressedTelemetryPending = false;
+uint32_t compressedTelemetryQueuedAtMs = 0;
+uint32_t lastCompressedTelemetryAttemptMs = 0;
+bool lastTelemetryTripState = false;
+String hilTimeMode = TIME_COMPRESSED_HIL ? "TIME_COMPRESSED_BATCH" : "REAL_TIME";
+String plantEngine = TIME_COMPRESSED_HIL ? "MATLAB_FUNCTION_BATCH" : "SIMULINK";
 float o2UnmetLStep = 0.0f;
 String scenarioName = "unknown";
 String scenarioFault = "none";
+String plantBridgeError = "";
 bool missedPlantDeadline = false;
+uint32_t lastBoardHeartbeatMs = 0;
 
 // ---------------- Utility helpers ----------------
 void m2Log(const char* level, const char* fmt, ...) {
@@ -266,6 +319,15 @@ PubSubClient& activeMqtt() {
 
 bool activeMqttConnected() { return activeMqtt().connected(); }
 
+void clearCompressedTelemetryState() {
+  compressedTelemetryPending = false;
+  compressedWaitTimerStarted = false;
+  compressedTelemetryQueuedAtMs = 0;
+  lastCompressedTelemetryAttemptMs = 0;
+  upperWaitStartedMs = 0;
+  timeCompressedAwaitingUpperCommand = false;
+}
+
 void subscribePlantTopics(PubSubClient &client) {
   client.setCallback(mqttCallback);
   client.setBufferSize(6144);
@@ -275,6 +337,21 @@ void subscribePlantTopics(PubSubClient &client) {
   client.subscribe(TOPIC_LEGACY_EMERGENCY, 1);
   client.subscribe("pem/emergency", 1);
   client.subscribe("arduino/schedule", 1);
+}
+
+void publishRunAck(const char* type, const char* status, const char* reason = "") {
+  if (!activeMqttConnected()) return;
+  StaticJsonDocument<256> d;
+  d["type"] = type;
+  d["status"] = status;
+  d["run_id"] = activeRunId;
+  if (reason && reason[0]) d["reason"] = reason;
+  d["design_locked"] = matlabDesignLocked;
+  d["controller"] = controllerMode;
+  d["timestamp_ms"] = millis();
+  char payload[256];
+  const size_t n = serializeJson(d, payload, sizeof(payload));
+  if (n > 0) activeMqtt().publish(TOPIC_RUN_ACK, (const uint8_t*)payload, n, false);
 }
 
 void updateEffectiveCurrentLimits() {
@@ -335,6 +412,8 @@ void sendPlantStepRequest() {
   d["tariff_KES_kWh"] = upperTariffKESkWh;
   d["H2_draw_kg_s"] = upperH2DrawKgS;
   d["H2_leak_ppm_inject"] = upperH2LeakPpmInject;
+  d["sensor_fault_inject"] = upperSensorFaultInject;
+  d["purity_alarm_inject"] = upperPurityAlarmInject;
   d["hour"] = upperHour;
   d["scenario"] = upperScenario;
   d["fault_state"] = upperFaultState;
@@ -350,22 +429,117 @@ void sendPlantStepRequest() {
   if (seq == 1) m2Log("HIL", "First 1 s plant-step request sent to MATLAB over USB Serial.");
 }
 
+// Execute the real lower-MPC law on the GIGA for each of the 300 one-second
+// virtual samples. MATLAB then integrates the canonical plant over this command
+// vector and returns the measured/modelled plant state for observer synchronisation.
+void executeLowerControlBatch(uint32_t now) {
+  if (controllerMode == "STOP" || latchedTrip || awaitingPlantResetAck ||
+      requestPending || timeCompressedAwaitingUpperCommand || compressedTelemetryPending) return;
+  uint32_t batchStartUs = micros();
+  checkSafety();
+  if (latchedTrip) return;
+
+  StaticJsonDocument<8192> d;
+  const uint32_t seqStart = seq + 1UL;
+  const uint32_t steps = COMPRESSED_BATCH_STEPS;
+  const uint32_t seqEnd = seqStart + steps - 1UL;
+  d["type"] = "batch_step";
+  d["run_id"] = activeRunId;
+  d["seq"] = seqEnd;
+  d["seq_start"] = seqStart;
+  d["batch_steps"] = steps;
+  d["dt_s"] = MPC_DT_S;
+  d["tau_I_s"] = MPC_TAU_S;
+  d["PV_available_W"] = upperPVAvailableW;
+  d["O2_demand_Lpm"] = upperO2DemandLpm;
+  d["Tamb_C"] = upperTambC;
+  d["tariff_KES_kWh"] = upperTariffKESkWh;
+  d["H2_draw_kg_s"] = upperH2DrawKgS;
+  d["H2_leak_ppm_inject"] = upperH2LeakPpmInject;
+  d["sensor_fault_inject"] = upperSensorFaultInject;
+  d["purity_alarm_inject"] = upperPurityAlarmInject;
+  d["hour"] = upperHour;
+  d["scenario"] = upperScenario;
+  d["fault_state"] = upperFaultState;
+  JsonArray sx = d.createNestedArray("state");
+  for (int i = 0; i < 6; ++i) sx.add(stateVec[i]);
+  JsonArray commands = d.createNestedArray("I_cmd_A");
+
+  const float aI = expf(-MPC_DT_S / fmaxf(MPC_TAU_S, 1.0e-4f));
+  float currentEstimate = plantCurrentA;
+  float previousCommand = appliedCurrentA;
+  uint32_t solveTotalUs = 0;
+  for (uint32_t k = 0; k < steps; ++k) {
+    const float commandAgeSimS = fmaxf(0.0f, (plantTimeS + (float)k * MPC_DT_S) - upperCommandAtSimTimeS);
+    const bool upperFresh = commandAgeSimS <= COMPRESSED_COMMAND_TIMEOUT_SIM_S;
+    float commandA = 0.0f;
+    if (!latchedTrip && controllerMode != "STOP" && upperFresh) {
+      plantCurrentA = currentEstimate;
+      appliedCurrentA = previousCommand;
+      uint32_t solveStartUs = micros();
+      commandA = runLowerMPC(upperCurrentRefA);
+      solveTotalUs += (uint32_t)(micros() - solveStartUs);
+    }
+    commands.add(commandA);
+    previousCommand = commandA;
+    if (commandA <= 0.0f) currentEstimate = 0.0f;
+    else currentEstimate = aI * currentEstimate + (1.0f - aI) * clipf(commandA, effectiveIminA, effectiveImaxA);
+  }
+
+  predictedCurrentEndA = currentEstimate;
+  plantCurrentA = currentEstimate;
+  appliedCurrentA = previousCommand;
+  seq = seqEnd;
+  batchRequestSeqEnd = seqEnd;
+  batchStepsCompleted = steps;
+  lowerBatchWallMs = (float)(micros() - batchStartUs) / 1000.0f;
+  lowerLoopMs = lowerBatchWallMs / (float)steps;
+  lowerSolveMs = (float)solveTotalUs / 1000.0f / (float)steps;
+  lowerTickIntervalMs = 0.0f;
+
+  char payload[8192];
+  size_t n = serializeJson(d, payload, sizeof(payload));
+  if (n == 0) {
+    missedPlantDeadline = true; ++missedDeadlineCount;
+    trip("plant_batch_json_overflow");
+    return;
+  }
+  Serial.println(payload);
+  Serial.flush();
+  lastRequestAtMs = millis();
+  requestPending = true;
+  plantReplyReady = false;
+  m2Log("HIL", "Compressed batch request sent to MATLAB: seq=%lu..%lu (%lu virtual 1-s steps; %u bytes JSON); awaiting response.",
+        (unsigned long)seqStart, (unsigned long)seqEnd, (unsigned long)steps, (unsigned)n);
+  (void)now;
+}
+
 // MATLAB owns the host COM port and returns one JSON response per request line.
 // This parser is non-blocking; Serial is not used for diagnostic text.
 void readSerialPlantBridge() {
-  static char line[3072];
+  static char line[4096];
   static size_t used = 0;
   while (Serial.available() > 0) {
     char c = (char)Serial.read();
     if (c == '\r') continue;
     if (c == '\n') {
       line[used] = '\0';
-      if (used > 0) processPlantReplyLine(line);
+      if (used > 0) {
+        StaticJsonDocument<128> probe;
+        if (!deserializeJson(probe, line)) {
+          const char* rxType = probe["type"] | "unknown";
+          m2Log("SERIAL_RX", "MATLAB response frame received: type=%s bytes=%u.", rxType, (unsigned)used);
+        } else {
+          m2Log("SERIAL_RX", "Malformed MATLAB response frame (%u bytes).", (unsigned)used);
+        }
+        processPlantReplyLine(line);
+      }
       used = 0;
     } else if (used < sizeof(line) - 1) {
       line[used++] = c;
     } else {
-      used = 0; // discard malformed/oversized frame and resynchronise at LF
+      m2Log("ERROR", "MATLAB serial response exceeded GIGA frame buffer (%u bytes); discarding until LF.", (unsigned)sizeof(line));
+      used = 0;
       missedPlantDeadline = true;
       ++missedDeadlineCount;
     }
@@ -436,7 +610,7 @@ void mqttCallback(char* topic, byte* payload, unsigned int length) {
   if (cmdSeq > 0) upperCommandSeq = cmdSeq;
   const char* type = doc["type"] | "";
 
-  // Forward the current supervisory disturbance values to the Simulink plant.
+  // Forward supervisory disturbance values to the MATLAB plant.
   if (doc.containsKey("PV_available_W")) upperPVAvailableW = fmaxf(0.0f, doc["PV_available_W"].as<float>());
   if (doc.containsKey("O2_demand_Lpm")) upperO2DemandLpm = fmaxf(0.0f, doc["O2_demand_Lpm"].as<float>());
   if (doc.containsKey("Tamb_C")) upperTambC = doc["Tamb_C"].as<float>();
@@ -455,12 +629,10 @@ void mqttCallback(char* topic, byte* payload, unsigned int length) {
   }
 
   if (String(type) == "acknowledge_fault_reset") {
-    // Clear a simulated fault latch without resetting Simulink state, buffers,
-    // sequence number or simulation time. Physical reset remains interlock-gated.
     mq8Raw = (uint16_t)analogRead(PIN_MQ8_ANALOG);
     bool mq8Healthy = (MQ8_TRIP_ADC <= 0) || (mq8Raw < MQ8_TRIP_ADC);
     bool physicalHealthy = matlabDesignLocked && effectiveImaxA > effectiveIminA;
-#if !M2_BENCH_MODE && !M2_BYPASS_SAFETY_PINS
+#if !BENCH_MODE && !BYPASS_SAFETY_PINS
     physicalHealthy = physicalHealthy &&
       digitalRead(PIN_ESTOP_OK) == LOW && digitalRead(PIN_H2_SENSOR_OK) == LOW &&
       digitalRead(PIN_OVERPRESSURE_OK) == LOW && digitalRead(PIN_WATER_OK) == LOW && mq8Healthy;
@@ -479,6 +651,7 @@ void mqttCallback(char* topic, byte* payload, unsigned int length) {
       appliedCurrentA = effectiveIminA;
       upperCommandAtMs = millis();
       requestPending = false;
+      clearCompressedTelemetryState();
       m2Log("SAFETY", "Fault latch acknowledged; Simulink state/inventories/time preserved.");
     } else {
       resetStatus = "fault_reset_rejected_process_not_clear";
@@ -491,7 +664,7 @@ void mqttCallback(char* topic, byte* payload, unsigned int length) {
     mq8Raw = (uint16_t)analogRead(PIN_MQ8_ANALOG);
     bool mq8Healthy = (MQ8_TRIP_ADC <= 0) || (mq8Raw < MQ8_TRIP_ADC);
     bool physicalHealthy = matlabDesignLocked && effectiveImaxA > effectiveIminA;
-#if !M2_BENCH_MODE && !M2_BYPASS_SAFETY_PINS
+#if !BENCH_MODE && !BYPASS_SAFETY_PINS
     physicalHealthy = physicalHealthy &&
       digitalRead(PIN_ESTOP_OK) == LOW && digitalRead(PIN_H2_SENSOR_OK) == LOW &&
       digitalRead(PIN_OVERPRESSURE_OK) == LOW && digitalRead(PIN_WATER_OK) == LOW && mq8Healthy;
@@ -501,6 +674,12 @@ void mqttCallback(char* topic, byte* payload, unsigned int length) {
       requestPending = false; plantReplyReady = false; havePlantReply = false;
       plantLinkPrimed = false;
       plantTimeS = 0.0f; simTimeS = 0.0f; seq = 0; missedDeadlineCount = 0;
+      lowerBatchWallMs = 0.0f; plantBatchWallMs = 0.0f; plantBatchAvgStepMs = 0.0f;
+      controllerEstimatorErrorA = 0.0f; batchStepsCompleted = 0; batchRequestSeqEnd = 0;
+      predictedCurrentEndA = 0.0f; plantBridgeError = "";
+      upperCommandAtSimTimeS = 0.0f;
+      clearCompressedTelemetryState();
+      lastTelemetryTripState = false;
       appliedCurrentA = effectiveIminA; upperCurrentRefA = effectiveIminA;
       upperCommandAtMs = millis(); upperCommandSeq = 0;
       plantCurrentA = effectiveIminA; cellVoltageV = 1.8f;
@@ -519,35 +698,54 @@ void mqttCallback(char* topic, byte* payload, unsigned int length) {
       lastPlantReplyMs = millis(); lastRequestAtMs = 0;
       m2Log("RUN", "Reset accepted; requesting fresh Simulink initial state.");
       sendPlantResetRequest(doc["run_id"] | "");
+      publishRunAck("reset_run_ack", "accepted_plant_reset_pending", "");
     } else {
       awaitingPlantResetAck = false;
       resetStatus = "rejected_physical_interlock";
       m2Log("SAFETY", "reset_run rejected (MQ8 ADC=%u, injected leak=%.1f ppm).", mq8Raw, upperH2LeakPpmInject);
+      publishRunAck("reset_run_ack", "rejected", "physical_interlock_or_design_not_locked");
     }
     return;
   }
+
+  if (String(type) == "continue_hil") {
+    // Supervisory outage deliberately suppressed a new reference. Preserve the
+    // previous reference and its virtual-time TTL, but release the batch gate.
+    clearCompressedTelemetryState();
+    m2Log("CONTROL", "Compressed HIL resumed without a new upper reference (fault=%s).",
+          upperFaultState.c_str());
+    return;
+  }
+
   if (String(type) == "stop_run") {
     controllerMode = "STOP"; upperCommandAtMs = 0; upperCurrentRefA = 0.0f;
     appliedCurrentA = 0.0f; resetStatus = "stopped";
-    m2Log("RUN", "stop_run received.");
+    clearCompressedTelemetryState();
+    m2Log("RUN", "stop_run received; no further virtual batches will be started.");
     return;
   }
+
   if (String(type) == "controller_mode") {
     const char* mode = doc["controller"] | "PROPOSED";
     String m(mode); m.toUpperCase();
     if (m == "PROPOSED" || m == "STOP") {
       controllerMode = m;
+      if (controllerMode == "STOP") clearCompressedTelemetryState();
       m2Log("CONTROL", "Arduino mode -> %s.", controllerMode.c_str());
     }
     return;
   }
+
   if (String(type) == "upper_hierarchical" && doc.containsKey("I_ref_A")) {
     upperCurrentRefA = clipf(doc["I_ref_A"].as<float>(), effectiveIminA, effectiveImaxA);
     upperCommandAtMs = millis();
+    upperCommandAtSimTimeS = plantTimeS;
+    clearCompressedTelemetryState();
     m2Log("CONTROL", "Upper reference accepted: %.2f A; PV=%.0f W, O2 demand=%.1f L/min.",
           upperCurrentRefA, upperPVAvailableW, upperO2DemandLpm);
     return;
   }
+
   if (doc.containsKey("I_ref_A")) {
     upperCurrentRefA = clipf(doc["I_ref_A"].as<float>(), effectiveIminA, effectiveImaxA);
     upperCommandAtMs = millis();
@@ -561,16 +759,23 @@ void mqttCallback(char* topic, byte* payload, unsigned int length) {
 
 // ==================== NETWORK / OPTIONAL GSM FAILOVER ====================
 void connectNetwork() {
+  static bool networkServiceStarted = false;
   static uint32_t lastNetworkServiceMs = 0;
+  static uint32_t lastWifiBeginMs = 0;
   static uint32_t lastWifiWarnMs = 0;
   static uint32_t lastMqttWarnMs = 0;
   const uint32_t now = millis();
-  if (now - lastNetworkServiceMs < 5000) return;
+
+  if (networkServiceStarted && (uint32_t)(now - lastNetworkServiceMs) < 2000UL) return;
+  networkServiceStarted = true;
   lastNetworkServiceMs = now;
 
-  if (!forceBothDown && WiFi.status() != WL_CONNECTED && strlen(WIFI_SSID) > 0) {
+  if (!forceBothDown && WiFi.status() != WL_CONNECTED && strlen(WIFI_SSID) > 0 &&
+      (lastWifiBeginMs == 0 || (uint32_t)(now - lastWifiBeginMs) >= 10000UL)) {
+    lastWifiBeginMs = now;
     WiFi.begin(WIFI_SSID, WIFI_PASS);
   }
+
   if (WiFi.status() == WL_CONNECTED && !mqtt.connected() && !forcePrimaryDown && !forceBothDown) {
     mqtt.setServer(MQTT_HOST, MQTT_PORT);
     mqtt.setCallback(mqttCallback);
@@ -579,6 +784,7 @@ void connectNetwork() {
     if (mqtt.connect(MQTT_CLIENT_ID)) {
       subscribePlantTopics(mqtt);
       usingGsm = false;
+      lastBoardHeartbeatMs = 0;
       m2Log("NET", "Wi-Fi MQTT connected: RSSI=%ld dBm, IP=%s", (long)WiFi.RSSI(), WiFi.localIP().toString().c_str());
     } else if (now - lastMqttWarnMs >= 15000UL) {
       lastMqttWarnMs = now;
@@ -594,9 +800,8 @@ void connectNetwork() {
       m2Log("GSM", "SIM800L modem initialised.");
     }
     if (!modem.isNetworkConnected()) modem.waitForNetwork(30000L);
-    if (modem.isNetworkConnected() && !modem.isGprsConnected()) {
+    if (modem.isNetworkConnected() && !modem.isGprsConnected())
       modem.gprsConnect(GSM_APN, GSM_USER, GSM_PASS);
-    }
     if (modem.isGprsConnected() && !mqttGsm.connected()) {
       mqttGsm.setServer(MQTT_HOST, MQTT_PORT);
       mqttGsm.setCallback(mqttCallback);
@@ -605,20 +810,21 @@ void connectNetwork() {
       if (mqttGsm.connect(MQTT_GSM_CLIENT_ID)) {
         subscribePlantTopics(mqttGsm);
         usingGsm = true;
+        lastBoardHeartbeatMs = 0;
         m2Log("NET", "GSM MQTT fallback connected.");
       }
     }
   }
 #endif
-  if (!activeMqttConnected() && now - lastWifiWarnMs >= 30000UL) {
+  if (!activeMqttConnected() && now - lastWifiWarnMs >= 15000UL) {
     lastWifiWarnMs = now;
-    m2Log("WARN", "No active MQTT connection. Check Wi-Fi credentials/broker or enable/configure GSM.");
+    // Warning is sent when MQTT reconnects; USB Serial is reserved for MATLAB.
   }
 }
 
 // ==================== PLANT RESPONSE HANDLING ====================
 void processPlantReplyLine(const char* line) {
-  StaticJsonDocument<3072> doc;
+  StaticJsonDocument<4096> doc;
   if (deserializeJson(doc, line)) return;
   const char* messageType = doc["type"] | "";
   if (String(messageType) == "reset_ack") {
@@ -626,6 +832,7 @@ void processPlantReplyLine(const char* line) {
       trip("invalid_simulink_reset_ack");
       awaitingPlantResetAck = false;
       resetStatus = "rejected_plant_reset";
+      publishRunAck("reset_run_ack", "rejected_matlab_reset", "MATLAB_reset_response_invalid");
       return;
     }
     JsonArray x0 = doc["state"].as<JsonArray>();
@@ -637,22 +844,39 @@ void processPlantReplyLine(const char* line) {
     oxygenBufferNm3 = stateVec[1] * 8.314462618f * 273.15f / 1.01325e5f;
     hydrogenBufferNm3 = stateVec[2] * 8.314462618f * 273.15f / 1.01325e5f;
     plantTimeS = 0.0f; simTimeS = 0.0f; seq = 0; requestPending = false;
-    // Do not publish the reset snapshot as a plant sample. The first logged
-    // row must correspond to a completed Simulink step (seq=1), not stale
-    // startup defaults such as 1.8 V or zero sensor flow.
+    lowerBatchWallMs = 0.0f; plantBatchWallMs = 0.0f; plantBatchAvgStepMs = 0.0f;
+    controllerEstimatorErrorA = 0.0f; batchStepsCompleted = 0; batchRequestSeqEnd = 0;
+    predictedCurrentEndA = 0.0f; plantBridgeError = "";
+    upperCommandAtSimTimeS = 0.0f;
+    clearCompressedTelemetryState();
+    lastTelemetryTripState = false;
     awaitingPlantResetAck = false; resetStatus = "accepted"; plantReplyReady = false;
     m2Log("HIL", "MATLAB reset ACK loaded six initial plant states; awaiting first completed step.");
+    publishRunAck("reset_run_ack", "plant_reset_accepted", "");
     return;
   }
-  if (String(messageType) != "slx_plant_response") return;
+
+  const bool batchResponse = String(messageType) == "slx_plant_batch_response";
+  if (String(messageType) != "slx_plant_response" && !batchResponse) return;
   if (!(doc["ok"] | false)) {
     requestPending = false;
-    trip("simulink_plant_step_error");
-    m2Log("ERROR", "Simulink step failed: %s", String((const char*)(doc["error"] | "unknown")).c_str());
+    plantBridgeError = String((const char*)(doc["error"] | "unknown MATLAB plant bridge error"));
+    trip(batchResponse ? "matlab_plant_batch_error" : "matlab_plant_step_error");
+    plantReplyReady = true;
+    havePlantReply = true;
+    m2Log("ERROR", "MATLAB plant bridge failed: %s", plantBridgeError.c_str());
     return;
   }
   if (!requestPending) return;
   if (doc.containsKey("seq") && (uint32_t)(doc["seq"] | 0) != seq) return;
+  if (batchResponse) {
+    batchStepsCompleted = doc["steps_completed"] | COMPRESSED_BATCH_STEPS;
+    const uint32_t completedSeq = doc["completed_seq"] | seq;
+    seq = completedSeq;
+    plantBatchWallMs = doc["plant_batch_wall_ms"] | 0.0f;
+    plantBatchAvgStepMs = doc["plant_batch_avg_step_ms"] | 0.0f;
+    plantStepMs = plantBatchAvgStepMs;
+  }
 
   plantTimeS = doc["time_s"] | plantTimeS;
   scenarioName = String((const char*)(doc["scenario"] | upperScenario.c_str()));
@@ -685,7 +909,7 @@ void processPlantReplyLine(const char* line) {
   vCellSensorV = cellVoltageV;
   tSensorC = stackTemperatureC;
   if (upperSensorFaultInject) {
-    iSensorA = effectiveImaxA + 500.0f; // deterministic out-of-range sensor injection
+    iSensorA = effectiveImaxA + 500.0f;
     trip("injected_out_of_range_current_sensor");
   }
   if (upperPurityAlarmInject) trip("injected_modelled_purity_alarm");
@@ -696,12 +920,15 @@ void processPlantReplyLine(const char* line) {
   tariffKESkWh = doc["tariff_KES_kWh"] | upperTariffKESkWh;
   stressIndex = doc["stress_idx"] | stressIndex;
   plantStepMs = doc["plant_step_ms"] | plantStepMs;
+  hilTimeMode = String((const char*)(doc["hil_time_mode"] | (TIME_COMPRESSED_HIL ? "TIME_COMPRESSED_BATCH" : "REAL_TIME")));
+  plantEngine = String((const char*)(doc["plant_engine"] | (TIME_COMPRESSED_HIL ? "MATLAB_FUNCTION_BATCH" : "SIMULINK")));
   missedPlantDeadline = doc["missed_deadline"] | false;
   o2UnmetLStep = doc["O2_unmet_L_step"] | 0.0f;
 
   if (doc.containsKey("xnext") && doc["xnext"].is<JsonArray>()) {
     JsonArray xn = doc["xnext"].as<JsonArray>();
     if (xn.size() == 6) {
+      if (batchResponse) controllerEstimatorErrorA = predictedCurrentEndA - xn[3].as<float>();
       for (int i = 0; i < 6; ++i) stateVec[i] = xn[i].as<float>();
       stackTemperatureC = stateVec[0]; plantCurrentA = stateVec[3];
       pvFilteredW = stateVec[4]; stressIndex = stateVec[5];
@@ -710,6 +937,10 @@ void processPlantReplyLine(const char* line) {
     }
   }
 
+  if (batchResponse && (doc["batch_interlock"] | false)) {
+    const char* batchReason = doc["batch_trip_reason"] | "modelled_batch_process_interlock";
+    trip(batchReason);
+  }
   if (h2LeakPpm > 500.0f) trip("modelled_external_h2_leak_alarm");
   if (h2InO2Ppm > H2_IN_O2_LIMIT_PPM) trip("modelled_h2_in_o2_safety_limit");
   if (stackTemperatureC >= TEMPERATURE_MAX_C) trip("stack_temperature_limit");
@@ -719,9 +950,14 @@ void processPlantReplyLine(const char* line) {
 
   lastPlantReplyMs = millis();
   plantCycleMs = (float)(lastPlantReplyMs - lastRequestAtMs);
-  if (plantCycleMs > LOWER_PERIOD_MS) { missedPlantDeadline = true; ++missedDeadlineCount; }
+  if (!TIME_COMPRESSED_HIL && plantCycleMs > LOWER_PERIOD_MS) {
+    missedPlantDeadline = true; ++missedDeadlineCount;
+  }
   requestPending = false; plantReplyReady = true; havePlantReply = true;
   plantLinkPrimed = true;
+  if (batchResponse || seq == 1 || (seq % 1000UL) == 0)
+    m2Log("HIL", "MATLAB plant response accepted: seq=%lu t=%.1fs batch_steps=%lu plant_ms=%.1f.",
+          (unsigned long)seq, plantTimeS, (unsigned long)batchStepsCompleted, plantBatchWallMs);
   if (seq == 1 || (seq % 1000UL) == 0)
     m2Log("HIL", "seq=%lu t=%.1f s I=%.2f A O2=%.2f/%.2f T=%.2f | step=%.2f ms cycle=%.2f ms",
           (unsigned long)seq, plantTimeS, plantCurrentA, oxygenFlowLpm, oxygenDemandLpm,
@@ -754,7 +990,7 @@ float runLowerMPC(float referenceA) {
 
 // ==================== SAFETY ====================
 void checkSafety() {
-#if !M2_BENCH_MODE && !M2_BYPASS_SAFETY_PINS
+#if !BENCH_MODE && !BYPASS_SAFETY_PINS
   if (digitalRead(PIN_ESTOP_OK) == HIGH) trip("external_estop_or_open_loop");
   if (digitalRead(PIN_H2_SENSOR_OK) == HIGH) trip("h2_leak_or_open_sensor_loop");
   if (digitalRead(PIN_OVERPRESSURE_OK) == HIGH) trip("overpressure_or_open_loop");
@@ -769,11 +1005,9 @@ void checkSafety() {
     if (modelledPurityPct < PURITY_MIN_MODEL_PCT) trip("modelled_oxygen_product_quality_limit");
     if (h2InO2Ppm > H2_IN_O2_LIMIT_PPM) trip("modelled_h2_in_o2_safety_limit");
   }
-  // Allow the first live MATLAB/Simulink request extra time for one-time
-  // host-side startup/JIT overhead. Once one valid step has returned, restore
-  // the normal 3 s link watchdog for every subsequent exchange.
-  const uint32_t linkTimeoutMs = plantLinkPrimed
-      ? PLANT_LINK_TIMEOUT_MS : PLANT_LINK_STARTUP_TIMEOUT_MS;
+  const uint32_t linkTimeoutMs = TIME_COMPRESSED_HIL
+      ? COMPRESSED_PLANT_LINK_TIMEOUT_MS
+      : (plantLinkPrimed ? PLANT_LINK_TIMEOUT_MS : PLANT_LINK_STARTUP_TIMEOUT_MS);
   if (requestPending && (millis() - lastRequestAtMs > linkTimeoutMs))
     trip("plant_link_timeout");
 }
@@ -849,12 +1083,69 @@ void initializeHMIAndRTC() {
   nextionCommand("sendme");
 }
 
-// ==================== TELEMETRY ====================
-void publishTelemetry() {
-  StaticJsonDocument<2048> d;
+// ==================== TELEMETRY / STARTUP HEARTBEAT ====================
+// A seq=0 heartbeat is a connection/readiness indicator, never a plant sample.
+void publishBoardHeartbeat() {
+  if (!activeMqttConnected() || forcePrimaryDown) return;
+  const uint32_t now = millis();
+  if (lastBoardHeartbeatMs != 0 && (uint32_t)(now - lastBoardHeartbeatMs) < 2000UL) return;
+  lastBoardHeartbeatMs = now;
+  StaticJsonDocument<768> d;
   d["type"] = "telemetry";
+  d["board_status"] = "mqtt_ready";
+  d["heartbeat"] = true;
+  d["seq"] = 0;
+  d["plant_seq"] = seq;
+  d["plant_time_s"] = plantTimeS;
+  d["plant_request_age_ms"] = requestPending ? (uint32_t)(now - lastRequestAtMs) : 0UL;
+  d["trip_latched"] = latchedTrip;
+  d["trip_reason"] = tripReason;
+  d["plant_bridge_error"] = plantBridgeError;
+  d["time_s"] = 0.0f;
+  d["run_id"] = activeRunId;
+  d["wifi_connected"] = (WiFi.status() == WL_CONNECTED);
+  d["mqtt_connected"] = activeMqttConnected();
+  d["mqtt_transport"] = usingGsm ? "GSM_MQTT" : "WiFi_MQTT";
+  d["design_locked"] = matlabDesignLocked;
+  d["controller"] = controllerMode;
+  d["reset_status"] = resetStatus;
+  d["plant_reset_pending"] = awaitingPlantResetAck;
+  d["plant_request_pending"] = requestPending;
+  d["hil_time_mode"] = hilTimeMode;
+  d["plant_engine"] = plantEngine;
+  char payload[768];
+  const size_t n = serializeJson(d, payload, sizeof(payload));
+  if (n > 0) activeMqtt().publish(TOPIC_TELEMETRY, (const uint8_t*)payload, n, false);
+}
+
+// Returns true only when PubSubClient accepts the packet for transmission.
+// PubSubClient's QoS-0 publish does not prove broker or Python receipt.
+bool publishTelemetry() {
+  if (!activeMqttConnected() || forcePrimaryDown) return false;
+  StaticJsonDocument<4096> d;
+  d["type"] = "telemetry";
+  d["board_status"] = activeMqttConnected() ? "mqtt_ready" : "offline";
+  d["wifi_connected"] = (WiFi.status() == WL_CONNECTED);
+  d["mqtt_connected"] = activeMqttConnected();
+  d["design_locked"] = matlabDesignLocked;
+  d["plant_reset_pending"] = awaitingPlantResetAck;
+  d["plant_request_pending"] = requestPending;
+  d["run_id"] = activeRunId;
   d["seq"] = seq;
   d["time_s"] = simTimeS > 0 ? simTimeS : plantTimeS;
+  d["hil_time_mode"] = hilTimeMode;
+  d["plant_engine"] = plantEngine;
+  d["hil_dt_s"] = MPC_DT_S;
+  d["controller_sample_period_sim_s"] = MPC_DT_S;
+  d["telemetry_stride_sim_s"] = TIME_COMPRESSED_HIL ?
+      (COMPRESSED_TELEMETRY_STRIDE_STEPS * MPC_DT_S) : MPC_DT_S;
+  d["controller_batch_steps"] = TIME_COMPRESSED_HIL ? COMPRESSED_BATCH_STEPS : 1;
+  d["batch_steps_completed"] = batchStepsCompleted;
+  d["lower_batch_wall_ms"] = lowerBatchWallMs;
+  d["plant_batch_wall_ms"] = plantBatchWallMs;
+  d["plant_batch_avg_step_ms"] = plantBatchAvgStepMs;
+  d["controller_estimator_error_A"] = controllerEstimatorErrorA;
+  d["real_time_deadline_applicable"] = !TIME_COMPRESSED_HIL;
   d["scenario"] = scenarioName;
   d["reset_status"] = resetStatus;
   d["controller"] = controllerMode;
@@ -900,16 +1191,87 @@ void publishTelemetry() {
   d["missed_deadline"] = missedPlantDeadline;
   d["interlock"] = latchedTrip;
   d["trip_reason"] = tripReason;
+  d["plant_bridge_error"] = plantBridgeError;
   d["mqtt_rssi"] = usingGsm ? 0 : WiFi.RSSI();
   d["communication_path"] = usingGsm ? "GSM_MQTT" : (mqtt.connected() ? "WiFi_MQTT" : "offline_hold");
   d["I_sensor_A"] = iSensorA;
   d["V_cell_sensor_V"] = vCellSensorV;
   d["T_sensor_C"] = tSensorC;
   d["H2_leak_ppm"] = h2LeakPpm;
-  char payload[2048];
+  char payload[4096];
   size_t n = serializeJson(d, payload, sizeof(payload));
-  if (activeMqttConnected() && !forcePrimaryDown)
-    activeMqtt().publish(TOPIC_TELEMETRY, (const uint8_t*)payload, n, false);
+  if (n == 0 || n >= sizeof(payload)) return false;
+  return activeMqtt().publish(TOPIC_TELEMETRY, (const uint8_t*)payload, n, false);
+}
+
+// ==================== LOWER CONTROL TICK ====================
+void executeLowerControlTick(uint32_t now) {
+  uint32_t loopStart = micros();
+  if (lastControlTickAtMs != 0)
+    lowerTickIntervalMs = (float)(now - lastControlTickAtMs);
+  lastControlTickAtMs = now;
+  checkSafety();
+
+  uint32_t solveStart = micros();
+  bool upperFresh = false;
+  if (TIME_COMPRESSED_HIL) {
+    const float commandAgeSimS = fmaxf(0.0f, plantTimeS - upperCommandAtSimTimeS);
+    upperFresh = (commandAgeSimS <= COMPRESSED_COMMAND_TIMEOUT_SIM_S);
+  } else {
+    upperFresh = (upperCommandAtMs != 0) && ((now - upperCommandAtMs) <= COMMAND_TIMEOUT_MS);
+  }
+
+  if (!latchedTrip) {
+    if (controllerMode == "STOP") appliedCurrentA = 0.0f;
+    else if (controllerMode == "PROPOSED" && !upperFresh) appliedCurrentA = 0.0f;
+    else if (controllerMode == "PROPOSED") appliedCurrentA = runLowerMPC(upperCurrentRefA);
+    else appliedCurrentA = 0.0f;
+  } else {
+    appliedCurrentA = 0.0f;
+  }
+  lowerSolveMs = (micros() - solveStart) / 1000.0f;
+
+  if (!requestPending && !awaitingPlantResetAck) sendPlantStepRequest();
+  lowerLoopMs = (micros() - loopStart) / 1000.0f;
+  if (!TIME_COMPRESSED_HIL && lowerLoopMs > LOWER_PERIOD_MS) {
+    missedPlantDeadline = true; ++missedDeadlineCount;
+  }
+}
+
+// Queue each completed compressed-HIL sample and retry MQTT publication.
+// The upper supervisory timeout begins only after a successful local publish.
+void serviceCompressedTelemetry(uint32_t now) {
+  if (!TIME_COMPRESSED_HIL || !compressedTelemetryPending) return;
+
+  const bool retryDue = (lastCompressedTelemetryAttemptMs == 0) ||
+      ((uint32_t)(now - lastCompressedTelemetryAttemptMs) >= COMPRESSED_TELEMETRY_RETRY_MS);
+
+  if (activeMqttConnected() && !forcePrimaryDown && retryDue) {
+    lastCompressedTelemetryAttemptMs = now;
+    const bool published = publishTelemetry();
+    if (published) {
+      compressedTelemetryPending = false;
+      if (timeCompressedAwaitingUpperCommand && !compressedWaitTimerStarted) {
+        upperWaitStartedMs = millis();
+        compressedWaitTimerStarted = true;
+        m2Log("HIL", "Plant telemetry accepted by MQTT client: seq=%lu. Upper watchdog started.",
+              (unsigned long)seq);
+      } else {
+        m2Log("HIL", "Plant telemetry accepted by MQTT client: seq=%lu.", (unsigned long)seq);
+      }
+    } else {
+      m2Log("WARN", "Plant telemetry publish failed; will retry: seq=%lu.", (unsigned long)seq);
+    }
+  }
+
+  if ((uint32_t)(now - compressedTelemetryQueuedAtMs) >
+      COMPRESSED_TELEMETRY_DELIVERY_TIMEOUT_MS) {
+    m2Log("ERROR", "Plant telemetry could not be published within %lu ms: seq=%lu.",
+          (unsigned long)COMPRESSED_TELEMETRY_DELIVERY_TIMEOUT_MS, (unsigned long)seq);
+    if (timeCompressedAwaitingUpperCommand && !latchedTrip)
+      trip("upper_telemetry_publish_timeout");
+    clearCompressedTelemetryState();
+  }
 }
 
 // ==================== SETUP / LOOP ====================
@@ -932,46 +1294,70 @@ void setup() {
 
 void loop() {
   connectNetwork();
-  if (activeMqttConnected()) activeMqtt().loop();
+  if (activeMqttConnected()) {
+    activeMqtt().loop();
+    publishBoardHeartbeat();
+  }
   readSerialPlantBridge();
   handleNextionInput();
   if (nextionHmiRefreshPending) { nextionHmiRefreshPending = false; updateNextionHMI(); }
 
+  uint32_t now = millis();
+  // Enforce the MATLAB USB-serial request/response watchdog independently.
+  if (requestPending && lastRequestAtMs > 0 &&
+      (uint32_t)(now - lastRequestAtMs) > COMPRESSED_PLANT_LINK_TIMEOUT_MS) {
+    uint32_t ageMs = (uint32_t)(now - lastRequestAtMs);
+    m2Log("ERROR", "MATLAB plant response timeout: seq=%lu age=%lu ms; check MATLAB SERIAL RX BYTES/frame diagnostics.",
+          (unsigned long)seq, (unsigned long)ageMs);
+    plantBridgeError = "MATLAB serial response timeout";
+    requestPending = false;
+    trip("plant_link_timeout");
+  }
+
   if (plantReplyReady) {
-    publishTelemetry();
+    const bool tripChanged = (latchedTrip != lastTelemetryTripState);
+    const bool telemetryDue = !TIME_COMPRESSED_HIL ||
+        (seq > 0 && (seq % COMPRESSED_TELEMETRY_STRIDE_STEPS) == 0) || tripChanged;
+
+    if (telemetryDue) {
+      lastTelemetryTripState = latchedTrip;
+      if (TIME_COMPRESSED_HIL) {
+        // Do not start the upper watchdog here. First queue and publish the
+        // plant sample; the retry service starts the watchdog after publish().
+        compressedTelemetryPending = true;
+        compressedTelemetryQueuedAtMs = millis();
+        lastCompressedTelemetryAttemptMs = 0;
+        timeCompressedAwaitingUpperCommand = (!latchedTrip && controllerMode != "STOP");
+        compressedWaitTimerStarted = false;
+        upperWaitStartedMs = 0;
+      } else {
+        (void)publishTelemetry();
+      }
+    }
     plantReplyReady = false;
     resetStatus = "not_requested";
   }
 
-  uint32_t now = millis();
-  if (now - lastTickMs >= LOWER_PERIOD_MS) {
-    uint32_t loopStart = micros();
-    if (lastControlTickAtMs != 0) lowerTickIntervalMs = (float)(now - lastControlTickAtMs);
-    lastControlTickAtMs = now;
+  serviceCompressedTelemetry(millis());
+
+  if (TIME_COMPRESSED_HIL) {
+    if (timeCompressedAwaitingUpperCommand && compressedWaitTimerStarted &&
+        (uint32_t)(millis() - upperWaitStartedMs) > COMPRESSED_UPPER_WAIT_TIMEOUT_MS) {
+      trip("upper_supervisory_timeout");
+      clearCompressedTelemetryState();
+    }
+
+    // No new batch may start while telemetry is queued or an upper reference
+    // is outstanding. This keeps the plant sample associated with its response.
+    if (controllerMode != "STOP" && !latchedTrip && !requestPending &&
+        !awaitingPlantResetAck && !compressedTelemetryPending &&
+        !timeCompressedAwaitingUpperCommand && (seq == 0 || havePlantReply)) {
+      executeLowerControlBatch(now);
+    }
+  } else if (now - lastTickMs >= LOWER_PERIOD_MS) {
     lastTickMs += LOWER_PERIOD_MS;
     if (now - lastTickMs > 3 * LOWER_PERIOD_MS) lastTickMs = now;
-    checkSafety();
-
-    uint32_t solveStart = micros();
-    if (!latchedTrip) {
-      bool upperFresh = (upperCommandAtMs != 0) && ((now - upperCommandAtMs) <= COMMAND_TIMEOUT_MS);
-      if (controllerMode == "STOP") appliedCurrentA = 0.0f;
-      else if (controllerMode == "PROPOSED" && !upperFresh) {
-        // Hold the last accepted safe output for a bounded interval, then
-        // move to zero current. A fresh authenticated supervisory command
-        // can resume operation after communications recover.
-        if (now - upperCommandAtMs > COMMAND_TIMEOUT_MS) appliedCurrentA = 0.0f;
-      }
-      else if (controllerMode == "PROPOSED") appliedCurrentA = runLowerMPC(upperCurrentRefA);
-      else appliedCurrentA = 0.0f;
-    } else {
-      appliedCurrentA = 0.0f;
-    }
-    lowerSolveMs = (micros() - solveStart) / 1000.0f;
-
-    if (!requestPending && !awaitingPlantResetAck) sendPlantStepRequest();
-    lowerLoopMs = (micros() - loopStart) / 1000.0f;
-    if (lowerLoopMs > LOWER_PERIOD_MS) { missedPlantDeadline = true; ++missedDeadlineCount; }
+    executeLowerControlTick(now);
   }
 
   if (now - lastHmiUpdateMs >= 1000UL) {
