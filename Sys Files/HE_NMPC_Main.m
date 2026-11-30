@@ -2,7 +2,7 @@ function varargout = HE_NMPC_Main(action, varargin)
 % HE_NMPC_Main — Manuscript 2 MATLAB/Simulink Serial HIL plant bridge.
 % MATLAB owns the Arduino USB COM port; MQTT remains on the GIGA/Python
 % supervisory and telemetry path, not on the Simulink plant request/response.
-% HIL plant exchanges are fixed at hil_dt_s (1 s in m2_config.json); the
+% HIL plant exchanges are fixed at hil_dt_s (1 s in config.json); the
 % supervisory economic layer remains on its separate 300 s period.
 
 requestedAction = '';
@@ -29,6 +29,13 @@ buildCache = struct('mdl','','failed',false);
 lastBest = [];
 plantSerial = [];
 simTimeS = 0;
+batchCfgCache = [];
+batchPvCache = [];
+% Buffered USB CDC receive state. Byte-triggered callbacks accumulate fragmented
+% packets until LF; this is deliberately independent of USB packet boundaries.
+serialRxBuffer = '';
+serialRxTotalBytes = 0;
+serialRxFrameCount = 0;
 
 % Dispatch command-line actions only after the nested-function state is ready.
 switch requestedAction
@@ -95,7 +102,7 @@ function onRun(~,~)
     fprintf('[HE-NMPC] WORKFLOW START\n');
     appendLog('--- WORKFLOW START ---');
     try
-        staleFiles = {'M2_PEM_Step.slx'};
+        staleFiles = {'PEM_Step.slx'};
         for k = 1:numel(staleFiles)
             mdl = regexprep(staleFiles{k}, '\.slx$','');
             try, if bdIsLoaded(mdl), close_system(mdl,0); end, catch, end
@@ -115,7 +122,7 @@ function onRun(~,~)
             best.areaCm2, best.nCells, best.J, best.temperatureC, best.pressurePa);
         fprintf('[HE-NMPC]%s\n', msg); appendLog(msg);
 
-        appendLog('PHASE 3/4: Building M2_PEM_Step.slx at the 1 s HIL exchange step.');
+        appendLog('PHASE 3/4: Building PEM_Step.slx at the 1 s HIL exchange step.');
         plantCfg = safeCfg();
         plantCfg.hospital_demand_Lpm = cfg.hospitalDemand;
         plantCfg.pvCapacity = cfg.pvCapacity;
@@ -154,12 +161,30 @@ function onStartSerial(~,~)
         if isempty(portName), portName = char(string(netCfg.serialPort)); end
         baudRate = double(netCfg.serialBaud);
         if isempty(buildCache.mdl), buildDynamicModel(netCfg); validateDynamicModel(); end
-        plantSerial = serialport(portName, baudRate, 'Timeout', 10);
+        if strcmpi(char(string(netCfg.hil_time_mode)), 'time_compressed')
+            validateCompressedPlantPath(netCfg);
+        end
+        plantSerial = serialport(portName, baudRate, 'Timeout', 30);
+        % Increase buffers after construction for 300-command JSON packets.
+        try, plantSerial.InputBufferSize = 16384; catch, end
+        try, plantSerial.OutputBufferSize = 16384; catch, end
         configureTerminator(plantSerial,"LF");
         flush(plantSerial);
-        configureCallback(plantSerial,"terminator",@onPlantSerial);
+        % Use byte-triggered reception and an explicit LF frame accumulator.
+        % A 1.6-kB batch can arrive in multiple USB CDC chunks; a terminator-only
+        % readline callback gives no visibility into partial arrivals.
+        serialRxBuffer = '';
+        serialRxTotalBytes = 0;
+        serialRxFrameCount = 0;
+        configureCallback(plantSerial,"byte",1,@onPlantSerial);
+        fprintf('[HE-NMPC][SERIAL] callback=byte count=1 input_buffer=%d output_buffer=%d terminator=LF\n', ...
+            plantSerial.InputBufferSize,plantSerial.OutputBufferSize);
         msg = sprintf('Serial plant bridge ready on %s at %d baud. MATLAB is the sole COM-port owner.',portName,baudRate);
-        appendLog(msg); fprintf('[HE-NMPC] %s\n',msg);
+        appendLog(msg);
+        if strcmpi(char(string(netCfg.hil_time_mode)),'time_compressed')
+            appendLog(sprintf('BATCH TIME-COMPRESSED: %d sequential 1-s plant/controller samples per USB exchange; upper update every %.0f virtual seconds.',netCfg.hil_batch_steps,netCfg.hil_telemetry_stride_s));
+        end 
+        fprintf('[HE-NMPC] %s\n',msg);
         set(statusText,'String',['Serial plant bridge ready: ' portName]);
     catch ME
         appendLog(['Serial bridge failed: ' ME.message]);
@@ -184,23 +209,94 @@ function onStopSerial(~,~)
 end
 
 function onPlantSerial(src,~)
+    % Read whatever bytes have arrived; do not wait for readline/terminator.
+    % The callback may be invoked for fragments, one frame, or multiple frames.
     try
-        payload = strtrim(readline(src));
-        if isempty(payload), return; end
+        nAvail = double(src.NumBytesAvailable);
+        if nAvail < 1, return; end
+        raw = read(src,nAvail,"uint8");
+        serialRxTotalBytes = serialRxTotalBytes + numel(raw);
+        serialRxBuffer = [serialRxBuffer char(raw)]; %#ok<AGROW>
+        fprintf('[HE-NMPC][SERIAL RX BYTES] total_received=%d newly_read=%d current_buffer=%d\n', ...
+            serialRxTotalBytes,numel(raw),numel(serialRxBuffer));
+
+        while true
+            lfPos = find(serialRxBuffer == char(10),1,'first');
+            if isempty(lfPos), break; end
+            payload = serialRxBuffer(1:lfPos-1);
+            serialRxBuffer = serialRxBuffer(lfPos+1:end);
+            payload = strrep(payload,char(13),'');
+            payload = strtrim(payload);
+            if isempty(payload), continue; end
+            serialRxFrameCount = serialRxFrameCount + 1;
+            fprintf('[HE-NMPC][SERIAL FRAME] complete frame=%d bytes=%d total_rx_bytes=%d remaining_buffer=%d\n', ...
+                serialRxFrameCount,strlength(string(payload)),serialRxTotalBytes,numel(serialRxBuffer));
+            processPlantSerialFrame(src,payload);
+        end
+
+        % Prevent an unbounded buffer if a damaged frame never supplies LF.
+        % Keep data after the most recent LF (normally empty after the loop).
+        if numel(serialRxBuffer) > 12000
+            fprintf(2,'[HE-NMPC][SERIAL ERROR] RX line exceeded 12000 bytes without LF; clearing incomplete frame (%d bytes).\n', ...
+                numel(serialRxBuffer));
+            serialRxBuffer = '';
+        end
+    catch ME
+        fprintf(2,'[HE-NMPC][SERIAL RX ERROR] %s\n',ME.message);
+    end
+end
+
+function processPlantSerialFrame(src,payload)
+    try
         d = jsondecode(char(payload));
         typ = '';
         try, typ = char(string(d.type)); catch, end
-        if ~strcmp(typ,'step') && ~strcmp(typ,'reset'), return; end
+        if ~strcmp(typ,'step') && ~strcmp(typ,'batch_step') && ~strcmp(typ,'reset')
+            fprintf('[HE-NMPC][SERIAL IGNORE] unknown frame type=%s bytes=%d\n',typ,strlength(string(payload)));
+            return;
+        end
+        rxBytes = strlength(string(payload));
+        if strcmp(typ,'batch_step')
+            fprintf('[HE-NMPC][SERIAL RX] batch_step seq=%d steps=%d bytes=%d\n', ...
+                getf(d,'seq',0),getf(d,'batch_steps',0),rxBytes);
+            fprintf('[HE-NMPC][BATCH] processing started: seq_start=%d seq_end=%d dt=%.3fs\n', ...
+                getf(d,'seq_start',0),getf(d,'seq',0),getf(d,'dt_s',NaN));
+        elseif strcmp(typ,'reset')
+            fprintf('[HE-NMPC][SERIAL RX] reset run_id=%s bytes=%d\n', ...
+                char(string(getf(d,'run_id',''))),rxBytes);
+        else
+            fprintf('[HE-NMPC][SERIAL RX] step seq=%d bytes=%d\n',getf(d,'seq',0),rxBytes);
+        end
+
         if strcmp(typ,'step')
             out = handleStep(d);
+        elseif strcmp(typ,'batch_step')
+            out = handleBatch(d);
         else
             simTimeS = 0;
-            x0 = m2_initialState(safeCfg());
+            x0 = initialState(safeCfg());
             out = struct('type','reset_ack','ok',true,'state',x0(:)');
         end
-        writeline(src,jsonencode(out));
+        reply = jsonencode(out);
+        writeline(src,reply);
+
+        if strcmp(typ,'reset')
+            fprintf('[HE-NMPC][SERIAL TX] reset_ack ok=%d state_len=%d bytes=%d\n', ...
+                logical(getf(out,'ok',false)),numel(getf(out,'state',[])),strlength(string(reply)));
+        elseif strcmp(typ,'batch_step')
+            fprintf('[HE-NMPC][SERIAL TX] batch_response seq=%d completed=%d/%d t=%.1fs wall=%.1fms\n', ...
+                getf(out,'seq',0),getf(out,'steps_completed',0),getf(out,'batch_steps',0), ...
+                getf(out,'time_s',0),getf(out,'plant_batch_wall_ms',NaN));
+            fprintf('[HE-NMPC][PLANT] t=%.1fs I=%.2fA Vcell=%.5fV Pstack=%.1fW T=%.2fC O2=%.3fL/min purity=%.5f%% H2inO2=%.2fppm P_O2=%.6fbar P_H2=%.9fbar H2buf=%.5fNm3 H2export=%.9gkg/s H2vent=%.9gkg/s batch=%d/%d\n', ...
+                getf(out,'time_s',0),getf(out,'I_stack_A',NaN),getf(out,'V_cell_V',NaN), ...
+                getf(out,'P_stack_W',NaN),getf(out,'T_stack_C',NaN),getf(out,'O2_flow_Lpm',NaN), ...
+                getf(out,'purity_model_pct',NaN),getf(out,'H2_in_O2_ppm',NaN), ...
+                getf(out,'P_O2_tank_bar',NaN),getf(out,'P_H2_bar',NaN), ...
+                getf(out,'H2_buffer_Nm3',NaN),getf(out,'H2_export_kg_s',0), ...
+                getf(out,'H2_vent_kg_s',0),getf(out,'steps_completed',0),getf(out,'batch_steps',0));
+        end
     catch ME
-        fprintf(2,'[HE-NMPC] Serial plant request failed: %s\n',ME.message);
+        fprintf(2,'[HE-NMPC][SERIAL ERROR] %s\n',ME.message);
         try
             seqNo = 0; reqType = '';
             if exist('d','var') && isstruct(d)
@@ -209,6 +305,8 @@ function onPlantSerial(src,~)
             end
             if strcmp(reqType,'reset')
                 resp = struct('type','reset_ack','ok',false,'state',[],'error',ME.message);
+            elseif strcmp(reqType,'batch_step')
+                resp = struct('type','slx_plant_batch_response','ok',false,'seq',seqNo,'error',ME.message);
             else
                 resp = struct('type','slx_plant_response','ok',false,'seq',seqNo,'error',ME.message);
             end
@@ -221,20 +319,23 @@ end
 
 function onClose(~,~)
     try, if ~isempty(plantSerial), configureCallback(plantSerial,"off"); plantSerial=[]; end, catch, end
-    try, if bdIsLoaded('M2_PEM_Step'), set_param('M2_PEM_Step','FastRestart','off'); end, catch, end
+    try, if bdIsLoaded('PEM_Step'), set_param('PEM_Step','FastRestart','off'); end, catch, end
     delete(fig);
 end
 
 % ==================== SLX STEP HANDLER ====================
 function out = handleStep(d)
-    cfg = safeCfg();
+    if isfield(d,'batch_mode') && logical(d.batch_mode)
+        cfg = batchCfgCache;
+    else
+        cfg = safeCfg();
+    end
     if isempty(buildCache.mdl), buildDynamicModel(cfg); end
     mdl = buildCache.mdl;
-    if ~bdIsLoaded(mdl), load_system([mdl '.slx']); end
 
     dt = double(getf(d,'dt_s',cfg.hil_dt_s));
     if abs(dt - cfg.hil_dt_s) > 1e-6
-        error('HIL dt mismatch: request %.6g s, configured Simulink dt %.6g s. Set both to hil_dt_s.', dt, cfg.hil_dt_s);
+        error('HIL dt mismatch: request %.6g s, configured plant dt %.6g s. Set both to hil_dt_s.', dt, cfg.hil_dt_s);
     end
     if ~isfield(d,'state') || numel(d.state) ~= 6
         error('step request must contain a six-element state');
@@ -252,28 +353,54 @@ function out = handleStep(d)
     scenarioName = char(string(getf(d,'scenario','hil_demo')));
     faultName = char(string(getf(d,'fault_state','nominal')));
 
-    pv = m2_configVector(cfg);
-    u = [I; pvAvailable; cfg.P_grid_max_W; o2Demand; tamb; h2Draw; tariff; dt];
-    assignin('base','m2_x',[0, x(:)'; dt, x(:)']);
-    assignin('base','m2_u',[0, u(:)'; dt, u(:)']);
-    assignin('base','m2_p',[0, pv(:)'; dt, pv(:)']);
-
-    % The model is precompiled in Accelerator/FastRestart mode during the
-    % one-time warm-up. Do not reset solver settings on every Serial request.
-    tic;
-    simOut = sim(mdl,'ReturnWorkspaceOutputs','on');
-    wall = toc * 1000;
-    [y,~] = m2_lastData(simOut.get('m2_y_log'),27);
-    [xn,~] = m2_lastData(simOut.get('m2_x_log'),6);
-    if isempty(y) || size(y,2) ~= 27 || isempty(xn) || size(xn,2) ~= 6
-        error('Unexpected Simulink log dimensions: y=%s, x=%s',mat2str(size(y)),mat2str(size(xn)));
+    if isfield(d,'batch_mode') && logical(d.batch_mode)
+        pv = batchPvCache;
+    else
+        pv = configVector(cfg);
     end
-    yE = y(end,:)'; xnE = xn(end,:)';
+    u = [I; pvAvailable; cfg.P_grid_max_W; o2Demand; tamb; h2Draw; tariff; dt];
+    mode = lower(char(string(cfg.hil_time_mode)));
+    if strcmp(mode,'time_compressed')
+        % plant_fn.m is the exact MATLAB function embedded in the Simulink
+        % MATLAB Function block. A one-time equivalence check is run at bridge
+        % startup; this fast path avoids the per-step sim() orchestration cost.
+        plantTimer = tic;
+        [yE,xnE] = plant_fn(x,u,pv);
+        wall = toc(plantTimer) * 1000;
+        engine = 'MATLAB_FUNCTION_FAST';
+        timeMode = 'TIME_COMPRESSED';
+        missed = false; % no wall-clock 1-Hz deadline is asserted in this mode
+    else
+        if ~bdIsLoaded(mdl), load_system([mdl '.slx']); end
+        assignin('base','x',[0, x(:)'; dt, x(:)']);
+        assignin('base','u',[0, u(:)'; dt, u(:)']);
+        assignin('base','p',[0, pv(:)'; dt, pv(:)']);
+        plantTimer = tic;
+        simOut = sim(mdl,'ReturnWorkspaceOutputs','on');
+        wall = toc(plantTimer) * 1000;
+        [y,~] = lastData(simOut.get('y_log'),27);
+        [xn,~] = lastData(simOut.get('x_log'),6);
+        if isempty(y) || size(y,2) ~= 27 || isempty(xn) || size(xn,2) ~= 6
+            error('Unexpected Simulink log dimensions: y=%s, x=%s',mat2str(size(y)),mat2str(size(xn)));
+        end
+        yE = y(end,:)'; xnE = xn(end,:)';
+        engine = 'SIMULINK';
+        timeMode = 'REAL_TIME';
+        missed = wall > 1000.0;
+    end
+    if numel(yE) ~= 27 || numel(xnE) ~= 6 || any(~isfinite(yE(:))) || any(~isfinite(xnE(:)))
+        error('Plant function returned invalid output dimensions or non-finite values.');
+    end
     simTimeS = simTimeS + dt;
-    pO2Tank = yE(8) + cfg.BOP_sep_dp_bar;
+    pO2Tank = min(double(cfg.pressure_max_bar), ...
+        max(0.05, double(yE(8)) + double(cfg.BOP_sep_dp_bar)));
     gridOver = max(0,yE(15)-cfg.P_grid_max_W);
-    fprintf('[HE-NMPC] step seq=%d T=%.2f I=%.1f V=%.3f purity=%.3f grid=%.0fW\n', ...
-        getf(d,'seq',0),yE(1),yE(2),yE(3),yE(13),yE(15));
+    seqNow = double(getf(d,'seq',0));
+    strideSteps = max(1,round(double(cfg.hil_telemetry_stride_s)/dt));
+    if seqNow <= 1 || mod(seqNow-1,strideSteps) == 0
+        fprintf('[HE-NMPC] %s step seq=%d t=%.1fs T=%.2f I=%.1f V=%.3f purity=%.3f grid=%.0fW | plant %.2fms\n', ...
+            timeMode,seqNow,simTimeS,yE(1),yE(2),yE(3),yE(13),yE(15),wall);
+    end
 
     out = struct('type','slx_plant_response','ok',true, ...
         'seq',getf(d,'seq',0),'time_s',simTimeS,'xnext',xnE(:)', ...
@@ -290,8 +417,138 @@ function out = handleStep(d)
         'purity_model_pct',yE(13),'P_PV_W',yE(14),'PV_available_W',pvAvailable, ...
         'PV_filtered_W',xnE(5),'P_grid_W',yE(15),'grid_overlimit_W',gridOver, ...
         'tariff_KES_kWh',tariff,'stress_idx',yE(16),'plant_step_ms',wall, ...
-        'missed_deadline',wall > 1000.0,'O2_unmet_L_step',yE(17), ...
+        'missed_deadline',missed,'O2_unmet_L_step',yE(17), ...
+        'hil_time_mode',timeMode,'plant_engine',engine,'hil_dt_s',dt, ...
+        'controller_sample_period_sim_s',dt, ...
+        'telemetry_stride_sim_s',double(cfg.hil_telemetry_stride_s), ...
+        'real_time_deadline_applicable',strcmp(mode,'real_time'), ...
         'H2_leak_ppm',leakPpm,'scenario',scenarioName,'fault',faultName);
+end
+
+function out = handleBatch(d)
+    % One USB exchange carries 300 ordered one-second controller commands.
+    % The GIGA has already executed its lower-MPC law once per virtual second
+    % and propagated its exact first-order current estimate. MATLAB then
+    % integrates the canonical plant_fn sequentially for every command.
+    % The full plant state is synchronised back to the GIGA at the block end.
+    cfg = safeCfg();
+    dt = double(getf(d,'dt_s',cfg.hil_dt_s));
+    batchSteps = double(getf(d,'batch_steps',0));
+    cmds = double(getf(d,'I_cmd_A',[]));
+    if abs(dt-cfg.hil_dt_s)>1e-9 || abs(dt-1.0)>1e-9
+        error('Batch HIL requires a 1-s virtual plant step; received dt=%.9g.',dt);
+    end
+    if batchSteps<1 || batchSteps~=round(batchSteps) || numel(cmds)~=batchSteps
+        error('batch_steps must be a positive integer matching the I_cmd_A vector length.');
+    end
+    expectedSteps = double(getf(cfg,'hil_batch_steps',cfg.hil_telemetry_stride_s/cfg.hil_dt_s));
+    if batchSteps~=expectedSteps
+        error('GIGA batch length %d differs from configured hil_batch_steps %d.',batchSteps,expectedSteps);
+    end
+    tauBoard = double(getf(d,'tau_I_s',NaN));
+    if ~isfinite(tauBoard) || abs(tauBoard-double(cfg.tau_I_s))>1e-9
+        error('GIGA/MATLAB current-estimator tau mismatch (GIGA %.9g s, plant %.9g s).',tauBoard,double(cfg.tau_I_s));
+    end
+    if ~isfield(d,'state') || numel(d.state)~=6
+        error('batch_step requires a six-element initial state.');
+    end
+    seqStart = double(getf(d,'seq_start',1));
+    seqEnd = double(getf(d,'seq',seqStart+batchSteps-1));
+    if seqEnd-seqStart+1 ~= batchSteps
+        error('Batch sequence range is inconsistent with batch_steps.');
+    end
+
+    x = double(d.state(:));
+    pv = configVector(cfg);
+    batchCfgCache = cfg;
+    batchPvCache = pv;
+    batchTimer = tic;
+    last = struct();
+    stepsCompleted = 0;
+    tripReason = '';
+    leakPpm = double(getf(d,'H2_leak_ppm_inject',0));
+    for k = 1:batchSteps
+        step = d;
+        step.type = 'step';
+        step.batch_mode = true;
+        step.seq = seqStart+k-1;
+        step.state = x(:)';
+        step.I_cmd_A = cmds(k);
+        step.dt_s = dt;
+        last = handleStep(step);
+        if ~isfield(last,'ok') || ~last.ok
+            error('Plant function failed at virtual batch step %d.',k);
+        end
+        x = double(last.xnext(:));
+        stepsCompleted = k;
+
+        % Enforce modelled process trips at the original 1-s integration
+        % resolution, not only at the 300-s supervisory boundary.
+        if logical(getf(d,'sensor_fault_inject',false))
+            tripReason = 'injected_out_of_range_current_sensor';
+        elseif logical(getf(d,'purity_alarm_inject',false))
+            tripReason = 'injected_modelled_purity_alarm';
+        elseif leakPpm > 500.0
+            tripReason = 'modelled_external_h2_leak_alarm';
+        elseif double(last.T_stack_C) >= double(cfg.max_temperature_C)
+            tripReason = 'stack_temperature_limit';
+        elseif double(last.V_cell_V) >= double(cfg.max_voltage_V)
+            tripReason = 'cell_voltage_limit';
+        elseif max(double(last.P_O2_tank_bar),double(last.P_H2_bar)) > double(cfg.pressure_max_bar) + 1e-6
+            % Ignore only sub-pascal floating-point reconstruction noise at the
+            % model's already-enforced tank inventory cap. The 30-bar limit is
+            % unchanged; real over-limit values still latch the pressure trip.
+            tripReason = 'pressure_limit';
+        elseif double(last.H2_in_O2_ppm) > double(cfg.H2_in_O2_limit_ppm)
+            tripReason = 'modelled_h2_in_o2_safety_limit';
+        elseif double(last.purity_model_pct) < double(cfg.purity_min_pct)
+            tripReason = 'modelled_oxygen_product_quality_limit';
+        end
+        if ~isempty(tripReason)
+            break;
+        end
+    end
+    % Explicit H2 storage diagnostics: venting is the modelled disposition of
+    % unexported hydrogen once the fixed-volume tank reaches its configured cap.
+    if isfield(last,'P_H2_bar') && ...
+            (double(last.P_H2_bar) >= double(cfg.pressure_max_bar)-1e-4 || ...
+             double(getf(last,'H2_vent_kg_s',0)) > 0)
+        Rgas=8.314462618;
+        rawStateH2Bar=double(x(3))*Rgas*max(double(x(1))+273.15,250)/...
+            max(double(cfg.H2_tank_volume_m3),1e-6)/1e5;
+        fprintf('[HE-NMPC][H2 STORAGE] t=%.1fs P_H2=%.12fbar state_recalc=%.12fbar limit=%.6fbar H2buf=%.6fNm3 export=%.9gkg/s vent=%.9gkg/s\n', ...
+            double(getf(last,'time_s',simTimeS)),double(last.P_H2_bar),rawStateH2Bar, ...
+            double(cfg.pressure_max_bar),double(getf(last,'H2_buffer_Nm3',0)), ...
+            double(getf(last,'H2_export_kg_s',0)),double(getf(last,'H2_vent_kg_s',0)));
+    end
+    batchWallMs = toc(batchTimer)*1000.0;
+    batchCfgCache = [];
+    batchPvCache = [];
+
+    out = last;
+    out.type = 'slx_plant_batch_response';
+    out.seq = seqEnd;                    % request/batch acknowledgement id
+    out.completed_seq = seqStart+stepsCompleted-1;
+    out.steps_completed = stepsCompleted;
+    out.batch_steps = batchSteps;
+    out.plant_batch_wall_ms = batchWallMs;
+    out.plant_batch_avg_step_ms = batchWallMs/max(stepsCompleted,1);
+    out.plant_step_ms = out.plant_batch_avg_step_ms;
+    out.batch_interlock = ~isempty(tripReason);
+    out.batch_trip_reason = tripReason;
+    if ~isempty(tripReason)
+        fprintf(2,'[HE-NMPC][BATCH INTERLOCK] seq=%d completed=%d/%d reason=%s P_H2=%.12fbar P_O2=%.12fbar limit=%.9fbar H2buf=%.6fNm3 H2vent=%.9gkg/s\n', ...
+            seqEnd,stepsCompleted,batchSteps,tripReason,getf(last,'P_H2_bar',NaN), ...
+            getf(last,'P_O2_tank_bar',NaN),double(cfg.pressure_max_bar), ...
+            getf(last,'H2_buffer_Nm3',NaN),getf(last,'H2_vent_kg_s',0));
+    end
+    out.hil_time_mode = 'TIME_COMPRESSED_BATCH';
+    out.plant_engine = 'MATLAB_FUNCTION_BATCH';
+    out.hil_dt_s = dt;
+    out.controller_sample_period_sim_s = dt;
+    out.telemetry_stride_sim_s = double(cfg.hil_telemetry_stride_s);
+    out.controller_batch_steps = batchSteps;
+    out.real_time_deadline_applicable = false;
 end
 
 function v = getf(s,f,def)
@@ -372,7 +629,7 @@ end
 
 % ==================== CONFIGURATION ====================
 function cfg = safeCfg()
-    cfgPath=fullfile(savePath,'m2_data','m2_config.json');
+    cfgPath=fullfile(savePath,'data','config.json');
     if isfile(cfgPath), cfg=jsondecode(fileread(cfgPath)); else, cfg=struct(); end
     defaults=struct( ...
         'N_cells',80,'A_cell_cm2',641,'O2_tank_volume_m3',2,'H2_tank_volume_m3',2, ...
@@ -385,7 +642,8 @@ function cfg = safeCfg()
         'k_cross_0',50,'k_cross_1',5,'BOP_sep_dp_bar',0.3, ...
         'BOP_dryer_power_frac',0.03,'BOP_O2_comp_kWh_kg',0.15,'BOP_H2_comp_kWh_kg',1.5, ...
         'hospital_demand_Lpm',48,'tariff_off_KES',12,'tariff_mid_KES',18,'tariff_peak_KES',24, ...
-        'hil_dt_s',1,'sil_dt_s',300,'dt_batch_s',300,'max_voltage_V',2.5, ...
+        'hil_dt_s',1,'sil_dt_s',300,'dt_batch_s',300, ...
+        'hil_time_mode','time_compressed','hil_telemetry_stride_s',300,'hil_batch_steps',300,'max_voltage_V',2.5, ...
         'max_temperature_C',80,'purity_min_pct',99.5);
     names=fieldnames(defaults);
     for i=1:numel(names)
@@ -404,8 +662,26 @@ function cfg = safeCfg()
     cfg.tariff_mid_KES=double(cfg.tariff_mid_KES);
     cfg.dt_batch_s=double(cfg.dt_batch_s);
     cfg.hil_dt_s=double(cfg.hil_dt_s);
+    cfg.hil_telemetry_stride_s=double(cfg.hil_telemetry_stride_s);
+    cfg.hil_batch_steps=double(cfg.hil_batch_steps);
+    cfg.hil_time_mode=char(string(cfg.hil_time_mode));
     if cfg.hil_dt_s<=0, error('hil_dt_s must be > 0'); end
-    % Keep the active SIL/HIL plant geometry anchored to m2_config.json.
+    if cfg.hil_telemetry_stride_s<=0, error('hil_telemetry_stride_s must be > 0'); end
+    if strcmpi(cfg.hil_time_mode,'time_compressed')
+        if abs(cfg.hil_dt_s-1.0)>1e-9, error('Time-compressed HIL requires hil_dt_s=1 s.'); end
+        if cfg.hil_batch_steps~=300 || abs(cfg.hil_telemetry_stride_s-300.0)>1e-9
+            error('This GIGA batch firmware requires exactly 300 one-second virtual samples per supervisory exchange.');
+        end
+        if abs(cfg.hil_telemetry_stride_s/cfg.hil_dt_s-round(cfg.hil_telemetry_stride_s/cfg.hil_dt_s))>1e-9
+            error('hil_telemetry_stride_s must be an integer multiple of hil_dt_s.');
+        end
+        if abs(cfg.hil_batch_steps*cfg.hil_dt_s-cfg.hil_telemetry_stride_s)>1e-9
+            error('hil_batch_steps * hil_dt_s must equal hil_telemetry_stride_s.');
+        end
+    elseif ~strcmpi(cfg.hil_time_mode,'real_time')
+        error('hil_time_mode must be time_compressed or real_time.');
+    end
+    % Keep the active SIL/HIL plant geometry anchored to config.json.
     % The optimizer result (lastBest) is reported as a design-study result,
     % but is not silently substituted into the HIL plant: the Python
     % collector and frozen surrogate use the same configuration file.
@@ -436,67 +712,99 @@ function mdl = buildDynamicModel(cfg)
         return;
     end
     try
-        fnPath=fullfile(savePath,'m2_plant_fn.m');
+        fnPath=fullfile(savePath,'plant_fn.m');
         fid=fopen(fnPath,'w');
         if fid<0, error('Cannot write %s',fnPath); end
         c=onCleanup(@()fclose(fid));
-        fprintf(fid,'%s\n',m2_plant_function_code_body());
+        fprintf(fid,'%s\n',plant_function_code_body());
         clear c;
+        clear plant_fn;
         rehash path;
-        x0=m2_initialState(cfg);
-        pv=m2_configVector(cfg);
+        x0=initialState(cfg);
+        pv=configVector(cfg);
         u0=[cfg.I_min_A;0;cfg.P_grid_max_W;cfg.hospital_demand_Lpm;25;0;cfg.tariff_mid_KES;cfg.hil_dt_s];
         dt=cfg.hil_dt_s;
-        assignin('base','m2_x',[0,x0(:)';dt,x0(:)']);
-        assignin('base','m2_u',[0,u0(:)';dt,u0(:)']);
-        assignin('base','m2_p',[0,pv(:)';dt,pv(:)']);
-        m2_buildOneModel('M2_PEM_Step',dt);
-        if ~bdIsLoaded('M2_PEM_Step'), load_system('M2_PEM_Step.slx'); end
-        buildCache.mdl='M2_PEM_Step'; mdl=buildCache.mdl;
-        fprintf('[HE-NMPC] SLX built: M2_PEM_Step.slx (fixed step %.3f s)\n',dt);
+        assignin('base','x',[0,x0(:)';dt,x0(:)']);
+        assignin('base','u',[0,u0(:)';dt,u0(:)']);
+        assignin('base','p',[0,pv(:)';dt,pv(:)']);
+        buildOneModel('PEM_Step',dt);
+        if ~bdIsLoaded('PEM_Step'), load_system('PEM_Step.slx'); end
+        buildCache.mdl='PEM_Step'; mdl=buildCache.mdl;
+        fprintf('[HE-NMPC] SLX built: PEM_Step.slx (fixed step %.3f s)\n',dt);
     catch ME
         buildCache.failed=true;
-        try, close_system('M2_PEM_Step',0); catch, end
+        try, close_system('PEM_Step',0); catch, end
         error('Build failed: %s',ME.message);
     end
 end
 
 function validateDynamicModel()
-    if ~isfile('M2_PEM_Step.slx'), error('SLX missing'); end
-    if ~bdIsLoaded('M2_PEM_Step'), load_system('M2_PEM_Step.slx'); end
+    if ~isfile('PEM_Step.slx'), error('SLX missing'); end
+    if ~bdIsLoaded('PEM_Step'), load_system('PEM_Step.slx'); end
     cfg=safeCfg();
-    fixedStep=str2double(get_param('M2_PEM_Step','FixedStep'));
+    fixedStep=str2double(get_param('PEM_Step','FixedStep'));
     if abs(fixedStep-cfg.hil_dt_s)>1e-9
-        error('M2_PEM_Step fixed step %.6g does not match hil_dt_s %.6g',fixedStep,cfg.hil_dt_s);
+        error('PEM_Step fixed step %.6g does not match hil_dt_s %.6g',fixedStep,cfg.hil_dt_s);
     end
     try
-        mode = get_param('M2_PEM_Step','SimulationMode');
+        mode = get_param('PEM_Step','SimulationMode');
         if ~strcmpi(mode,'accelerator')
-            set_param('M2_PEM_Step','SimulationMode','accelerator');
+            set_param('PEM_Step','SimulationMode','accelerator');
         end
-        set_param('M2_PEM_Step','FastRestart','on');
+        set_param('PEM_Step','FastRestart','on');
     catch ME
         error('Could not enable Accelerator/FastRestart: %s',ME.message);
     end
 end
 
 function warmUpDynamicPlant(cfg)
-    mdl='M2_PEM_Step';
+    mdl='PEM_Step';
     if ~bdIsLoaded(mdl), load_system([mdl '.slx']); end
-    x0=m2_initialState(cfg); pv=m2_configVector(cfg);
+    x0=initialState(cfg); pv=configVector(cfg);
     u0=[cfg.I_min_A;0;cfg.P_grid_max_W;cfg.hospital_demand_Lpm;25;0;cfg.tariff_mid_KES;cfg.hil_dt_s];
     dt=cfg.hil_dt_s;
-    assignin('base','m2_x',[0,x0(:)';dt,x0(:)']);
-    assignin('base','m2_u',[0,u0(:)';dt,u0(:)']);
-    assignin('base','m2_p',[0,pv(:)';dt,pv(:)']);
+    assignin('base','x',[0,x0(:)';dt,x0(:)']);
+    assignin('base','u',[0,u0(:)';dt,u0(:)']);
+    assignin('base','p',[0,pv(:)';dt,pv(:)']);
     set_param(mdl,'FixedStep',num2str(dt),'StopTime',num2str(dt));
     simOut=sim(mdl,'ReturnWorkspaceOutputs','on');
-    [y,ys]=m2_lastData(simOut.get('m2_y_log'),27);
-    [x,xs]=m2_lastData(simOut.get('m2_x_log'),6);
+    [y,ys]=lastData(simOut.get('y_log'),27);
+    [x,xs]=lastData(simOut.get('x_log'),6);
     if size(y,2)~=27 || size(x,2)~=6
         error('Warm-up output dimensions invalid: y=%s x=%s',mat2str(ys),mat2str(xs));
     end
     fprintf('[HE-NMPC] Warm-up OK: y=%s, xnext=%s\n',mat2str(ys),mat2str(xs));
+end
+
+function validateCompressedPlantPath(cfg)
+    if exist('plant_fn','file') ~= 2
+        error('Generated plant_fn.m is missing. Rebuild the PEM_Step model first.');
+    end
+    if isempty(buildCache.mdl) || ~isfile([buildCache.mdl '.slx'])
+        error('Simulink reference model is unavailable for the compressed-path equivalence check.');
+    end
+    mdl=buildCache.mdl;
+    if ~bdIsLoaded(mdl), load_system([mdl '.slx']); end
+    x0=initialState(cfg); pv=configVector(cfg); dt=cfg.hil_dt_s;
+    u0=[cfg.I_min_A;0;cfg.P_grid_max_W;cfg.hospital_demand_Lpm;25;0;cfg.tariff_mid_KES;dt];
+    [yFast,xFast]=plant_fn(x0,u0,pv);
+    assignin('base','x',[0,x0(:)';dt,x0(:)']);
+    assignin('base','u',[0,u0(:)';dt,u0(:)']);
+    assignin('base','p',[0,pv(:)';dt,pv(:)']);
+    simOut=sim(mdl,'ReturnWorkspaceOutputs','on');
+    [yLog,~]=lastData(simOut.get('y_log'),27);
+    [xLog,~]=lastData(simOut.get('x_log'),6);
+    if isempty(yLog) || isempty(xLog)
+        error('Compressed-path validation failed: Simulink returned empty reference outputs.');
+    end
+    yRef=yLog(end,:)'; xRef=xLog(end,:)';
+    errY=max(abs(double(yFast(:))-double(yRef(:))));
+    errX=max(abs(double(xFast(:))-double(xRef(:))));
+    if ~isfinite(errY) || ~isfinite(errX) || errY>1e-6 || errX>1e-6
+        error('Fast plant equivalence failed (max |dy|=%.3g, max |dx|=%.3g). Refusing compressed HIL.',errY,errX);
+    end
+    appendLog(sprintf('Time-compressed plant equivalence PASS: max |dy|=%.3g, max |dx|=%.3g.',errY,errX));
+    fprintf('[HE-NMPC] Time-compressed plant equivalence PASS (dy=%.3g, dx=%.3g).\n',errY,errX);
 end
 
 function appendLog(msg)
@@ -513,12 +821,12 @@ end % main function
 % =====================================================================
 % LOCAL FUNCTIONS — plant and Simulink builder
 % =====================================================================
-function x0=m2_initialState(cfg)
+function x0=initialState(cfg)
     nO2_0=cfg.initial_O2_inventory_Nm3*1.01325e5/(8.314462618*273.15);
     x0=[cfg.initial_temperature_C;nO2_0;0;cfg.I_min_A;0;0];
 end
 
-function pv=m2_configVector(cfg)
+function pv=configVector(cfg)
     names={'N_cells','A_cell_cm2','O2_tank_volume_m3','H2_tank_volume_m3','O2_reserve_Nm3', ...
         'alpha','j0_A_cm2','r_ohm_cm2','k_conc','faradayEff','I_min_A','I_max_A', ...
         'pressure_max_bar','P_grid_max_W','pvCapacity','initial_temperature_C', ...
@@ -530,7 +838,7 @@ function pv=m2_configVector(cfg)
     end
 end
 
-function [data,shape]=m2_lastData(logObj,ncols)
+function [data,shape]=lastData(logObj,ncols)
     data=[];
     try
         if isstruct(logObj) && isfield(logObj,'signals') && isfield(logObj.signals,'values')
@@ -548,37 +856,37 @@ function [data,shape]=m2_lastData(logObj,ncols)
         end
         shape=size(data);
     catch ME
-        fprintf(2,'[HE-NMPC] m2_lastData failed: %s\n',ME.message);
+        fprintf(2,'[HE-NMPC] lastData failed: %s\n',ME.message);
         data=zeros(0,ncols); shape=[0,ncols];
     end
 end
 
-function m2_buildOneModel(mdlName,dt_s)
+function buildOneModel(mdlName,dt_s)
     if bdIsLoaded(mdlName), close_system(mdlName,0); end
     if isfile([mdlName '.slx']), delete([mdlName '.slx']); end
     new_system(mdlName); open_system(mdlName);
     add_block('simulink/Sources/From Workspace',[mdlName '/x_in'], ...
-        'VariableName','m2_x','SampleTime',num2str(dt_s),'Position',[30 80 130 120]);
+        'VariableName','x','SampleTime',num2str(dt_s),'Position',[30 80 130 120]);
     add_block('simulink/Sources/From Workspace',[mdlName '/u_in'], ...
-        'VariableName','m2_u','SampleTime',num2str(dt_s),'Position',[30 160 130 200]);
+        'VariableName','u','SampleTime',num2str(dt_s),'Position',[30 160 130 200]);
     add_block('simulink/Sources/From Workspace',[mdlName '/p_in'], ...
-        'VariableName','m2_p','SampleTime',num2str(dt_s),'Position',[30 240 130 280]);
+        'VariableName','p','SampleTime',num2str(dt_s),'Position',[30 240 130 280]);
     fcnPath=[mdlName '/plant'];
     add_block('simulink/User-Defined Functions/MATLAB Function',fcnPath, ...
         'Position',[220 120 460 340]);
     stub=sprintf(['function [y,xnext] = plant(x,u,p)\n' ...
         '%%#codegen\n' ...
-        '[y,xnext] = m2_plant_fn(x,u,p);\n' ...
+        '[y,xnext] = plant_fn(x,u,p);\n' ...
         'end']);
     rt=sfroot;
     chart=rt.find('-isa','Stateflow.EMChart','Path',fcnPath);
     if isempty(chart), error('Could not obtain MATLAB Function chart at %s',fcnPath); end
     chart.Script=stub;
     add_block('simulink/Sinks/To Workspace',[mdlName '/y_out'], ...
-        'VariableName','m2_y_log','SaveFormat','Structure With Time', ...
+        'VariableName','y_log','SaveFormat','Structure With Time', ...
         'SampleTime',num2str(dt_s),'Position',[520 140 620 180]);
     add_block('simulink/Sinks/To Workspace',[mdlName '/x_out'], ...
-        'VariableName','m2_x_log','SaveFormat','Structure With Time', ...
+        'VariableName','x_log','SaveFormat','Structure With Time', ...
         'SampleTime',num2str(dt_s),'Position',[520 240 620 280]);
     add_line(mdlName,'x_in/1','plant/1','autorouting','on');
     add_line(mdlName,'u_in/1','plant/2','autorouting','on');
@@ -591,9 +899,9 @@ function m2_buildOneModel(mdlName,dt_s)
     save_system(mdlName);
 end
 
-function code=m2_plant_function_code_body()
+function code=plant_function_code_body()
 lines={ ...
-'function [y,xnext] = m2_plant_fn(x,u,p)' ...
+'function [y,xnext] = plant_fn(x,u,p)' ...
 '%#codegen' ...
 'R=8.314462618; F=96485.33212;' ...
 'T_C=x(1); nO2=x(2); nH2=x(3); I_act=x(4); PVf=x(5); stress=x(6);' ...
@@ -608,8 +916,8 @@ lines={ ...
 'aI=exp(-dt/max(tau_I,1e-3)); I_c=min(max(I_cmd,I_min),I_max); I_n=aI*I_act+(1-aI)*I_c;' ...
 'end' ...
 'TK=max(T_C+273.15,250);' ...
-'pO2=max(0.05,nO2*R*TK/max(V_O2,1e-6)/1e5);' ...
-'pH2=max(0.05,nH2*R*TK/max(V_H2,1e-6)/1e5);' ...
+'pO2=min(Pmax,max(0.05,nO2*R*TK/max(V_O2,1e-6)/1e5));' ...
+'pH2=min(Pmax,max(0.05,nH2*R*TK/max(V_H2,1e-6)/1e5));' ...
 'Jcm=I_n/max(A,1e-9);' ...
 'Erev=1.42-0.0009*(T_C-75);' ...
 'etaA=(R*TK/(alpha*2*F))*asinh(Jcm/(2*max(j0,1e-9)));' ...
@@ -640,8 +948,8 @@ lines={ ...
 'aPV=exp(-dt/max(tau_PV,1e-3)); PV_av=min(max(PV_av,0),pvCap); PVf_n=aPV*PVf+(1-aPV)*PV_av;' ...
 'Ppv=min(Psys,max(PVf_n,0)); Pgrid=max(0,Psys-Ppv);' ...
 'TKnext=max(T_n+273.15,250);' ...
-'pO2tank=max(0.05,nO2_n*R*TKnext/max(V_O2,1e-6)/1e5);' ...
-'pH2n=max(0.05,nH2_n*R*TKnext/max(V_H2,1e-6)/1e5);' ...
+'pO2tank=min(Pmax,max(0.05,nO2_n*R*TKnext/max(V_O2,1e-6)/1e5));' ...
+'pH2n=min(Pmax,max(0.05,nH2_n*R*TKnext/max(V_H2,1e-6)/1e5));' ...
 'pO2n=max(0.05,pO2tank-pO2drop);' ...
 'ppm=(k0+k1*pH2n)/(Jcm+0.1); purity=min(100,max(90,100-ppm/1e4));' ...
 'ds=(max(0,T_n-70)/10+max(0,Jcm-1.5)+5*max(0,V-2.2))*(dt/3600)*1e-5;' ...
